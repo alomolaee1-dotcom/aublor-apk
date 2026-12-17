@@ -255,7 +255,19 @@ class MainActivity : AppCompatActivity() {
                     val savedMp4Path = withContext(Dispatchers.IO) {
                         try {
                             FileOutputStream(tempMp3).use { it.write(finalMp3) }
-                            VideoMuxer.muxDualAudio(this@MainActivity, videoUri, tempMp3, tempMp4)
+                            VideoMuxer.muxDualAudio(
+                                context = this@MainActivity,
+                                videoUri = videoUri,
+                                dubMp3File = tempMp3,
+                                outputMp4File = tempMp4,
+                                isCancelled = { dubJob?.isActive != true },
+                                onProgress = { msg ->
+                                    runOnUiThread {
+                                        tvStatus.text = msg
+                                    }
+                                }
+                            )
+                            runOnUiThread { tvStatus.text = "در حال ذخیره ویدئو در Downloads/Dublor..." }
                             saveFileToDownloads(dualMp4Name, "video/mp4", tempMp4)
                         } finally {
                             tempMp3.delete()
@@ -336,5 +348,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun appendLog(msg: String) {
         tvLog.append("$msg\n")
+        val layout = tvLog.layout
+        if (layout != null) {
+            val scrollAmount = layout.getLineTop(tvLog.lineCount) - tvLog.height
+            if (scrollAmount > 0) {
+                tvLog.scrollTo(0, scrollAmount)
+            }
+        }
     }
 }
