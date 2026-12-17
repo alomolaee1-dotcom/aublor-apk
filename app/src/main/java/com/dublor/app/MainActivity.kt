@@ -28,6 +28,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 
 class MainActivity : AppCompatActivity() {
@@ -37,9 +38,13 @@ class MainActivity : AppCompatActivity() {
 
     private var selectedEntries: List<SrtEntry> = emptyList()
     private var selectedBaseName: String = "dubbed"
+    private var selectedVideoUri: Uri? = null
+    private var selectedVideoName: String? = null
 
     private lateinit var btnPickSrt: Button
     private lateinit var tvSelectedFile: TextView
+    private lateinit var btnPickVideo: Button
+    private lateinit var tvSelectedVideo: TextView
     private lateinit var rbFarid: RadioButton
     private lateinit var tvSpeedLabel: TextView
     private lateinit var seekSpeed: SeekBar
@@ -55,12 +60,24 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val pickVideoLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) {
+            selectedVideoUri = uri
+            val name = getFileName(uri)
+            selectedVideoName = name
+            tvSelectedVideo.text = "✅ ویدئو: $name"
+            appendLog("🎬 ویدئو انتخاب شد: $name")
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
         btnPickSrt = findViewById(R.id.btnPickSrt)
         tvSelectedFile = findViewById(R.id.tvSelectedFile)
+        btnPickVideo = findViewById(R.id.btnPickVideo)
+        tvSelectedVideo = findViewById(R.id.tvSelectedVideo)
         rbFarid = findViewById(R.id.rbFarid)
         tvSpeedLabel = findViewById(R.id.tvSpeedLabel)
         seekSpeed = findViewById(R.id.seekSpeed)
@@ -85,6 +102,10 @@ class MainActivity : AppCompatActivity() {
             pickSrtLauncher.launch(arrayOf("*/*"))
         }
 
+        btnPickVideo.setOnClickListener {
+            pickVideoLauncher.launch(arrayOf("video/*"))
+        }
+
         btnStart.setOnClickListener {
             startDubbing()
         }
@@ -98,7 +119,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun getFileName(uri: Uri): String {
-        var name = "subtitle.srt"
+        var name = "file"
         contentResolver.query(uri, null, null, null, null)?.use { cursor ->
             val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
             if (idx >= 0 && cursor.moveToFirst()) {
@@ -122,7 +143,7 @@ class MainActivity : AppCompatActivity() {
             selectedBaseName = fileName.substringBeforeLast(".")
             tvSelectedFile.text = "✅ $fileName (${entries.size} خط زیرنویس)"
             btnStart.isEnabled = true
-            appendLog("📄 فایل بارگذاری شد: $fileName (${entries.size} خط)")
+            appendLog("📄 زیرنویس بارگذاری شد: $fileName (${entries.size} خط)")
         } catch (e: Exception) {
             tvSelectedFile.text = "❌ خطا در خواندن فایل: ${e.message}"
             btnStart.isEnabled = false
@@ -136,6 +157,7 @@ class MainActivity : AppCompatActivity() {
         val voice = if (rbFarid.isChecked) "fa-IR-FaridNeural" else "fa-IR-DilaraNeural"
         val pct = seekSpeed.progress - 20
         val rate = if (pct >= 0) "+$pct%" else "$pct%"
+        val videoUri = selectedVideoUri
 
         setRunningState(true)
         progressBar.max = entries.size
@@ -147,6 +169,7 @@ class MainActivity : AppCompatActivity() {
             try {
                 val semaphore = Semaphore(3)
                 var doneCount = 0
+                var okCount = 0
                 val audioMap = arrayOfNulls<ByteArray>(entries.size)
 
                 withContext(Dispatchers.IO) {
@@ -174,10 +197,11 @@ class MainActivity : AppCompatActivity() {
                                 audioMap[idx] = result
                                 withContext(Dispatchers.Main) {
                                     doneCount++
+                                    if (result != null) okCount++
                                     progressBar.progress = doneCount
                                     tvStatus.text = "در حال تولید صدا: $doneCount از ${entries.size}"
                                     if (doneCount % 5 == 0 || doneCount == entries.size) {
-                                        appendLog("  [$doneCount/${entries.size}] آماده شد.")
+                                        appendLog("  [$doneCount/${entries.size}] پردازش شد (موفق: $okCount).")
                                     }
                                 }
                             }
@@ -186,8 +210,12 @@ class MainActivity : AppCompatActivity() {
                     jobs.awaitAll()
                 }
 
+                if (okCount == 0) {
+                    throw RuntimeException("هیچ خطی با موفقیت تولید نشد. اتصال اینترنت یا فیلترشکن را بررسی کنید.")
+                }
+
                 tvStatus.text = "در حال چسباندن صداها روی تایم‌لاین..."
-                appendLog("🔗 در حال ساخت فایل نهایی MP3...")
+                appendLog("🔗 در حال ساخت فایل صوتی MP3...")
 
                 val finalMp3 = withContext(Dispatchers.Default) {
                     val out = ByteArrayOutputStream()
@@ -209,14 +237,39 @@ class MainActivity : AppCompatActivity() {
                     out.toByteArray()
                 }
 
-                val outName = "${selectedBaseName}_dub.mp3"
-                val savedPath = withContext(Dispatchers.IO) {
-                    saveMp3ToDownloads(outName, finalMp3)
+                val mp3Name = "${selectedBaseName}_dub.mp3"
+                val savedMp3Path = withContext(Dispatchers.IO) {
+                    saveBytesToDownloads(mp3Name, "audio/mpeg", finalMp3)
                 }
+                appendLog("✅ فایل صوتی ذخیره شد: $savedMp3Path")
 
-                tvStatus.text = "✅ انجام شد! ذخیره شد در Downloads/Dublor/$outName"
-                appendLog("🎉 فایل نهایی با موفقیت ساخته شد!")
-                appendLog("📁 مسیر: $savedPath")
+                if (videoUri != null) {
+                    tvStatus.text = "در حال ترکیب صدا با ویدئو (ساخت ویدئوی دوزبانه)..."
+                    appendLog("🎬 در حال ساخت ویدئوی دوزبانه (فارسی + اصلی)...")
+
+                    val tempMp3 = File(cacheDir, "temp_dub.mp3")
+                    val tempMp4 = File(cacheDir, "temp_dual.mp4")
+                    val videoBaseName = (selectedVideoName ?: selectedBaseName).substringBeforeLast(".")
+                    val dualMp4Name = "${videoBaseName}_dual.mp4"
+
+                    val savedMp4Path = withContext(Dispatchers.IO) {
+                        try {
+                            FileOutputStream(tempMp3).use { it.write(finalMp3) }
+                            VideoMuxer.muxDualAudio(this@MainActivity, videoUri, tempMp3, tempMp4)
+                            saveFileToDownloads(dualMp4Name, "video/mp4", tempMp4)
+                        } finally {
+                            tempMp3.delete()
+                            tempMp4.delete()
+                        }
+                    }
+
+                    tvStatus.text = "✅ انجام شد! ویدئوی دوزبانه در Downloads/Dublor ذخیره شد"
+                    appendLog("🎉 ویدئوی دوزبانه با موفقیت ساخته شد!")
+                    appendLog("📁 مسیر ویدئو: $savedMp4Path")
+                } else {
+                    tvStatus.text = "✅ انجام شد! ذخیره شد در Downloads/Dublor/$mp3Name"
+                    appendLog("🎉 فایل صوتی نهایی با موفقیت ساخته شد!")
+                }
             } catch (e: Exception) {
                 tvStatus.text = "❌ خطا: ${e.message}"
                 appendLog("❌ خطا: ${e.message}")
@@ -226,11 +279,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun saveMp3ToDownloads(fileName: String, data: ByteArray): String {
+    private fun saveBytesToDownloads(fileName: String, mimeType: String, data: ByteArray): String {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                put(MediaStore.MediaColumns.MIME_TYPE, "audio/mpeg")
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
                 put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Dublor")
             }
             val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
@@ -246,8 +299,37 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun saveFileToDownloads(fileName: String, mimeType: String, sourceFile: File): String {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Dublor")
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw RuntimeException("امکان ذخیره ویدئو در Downloads وجود ندارد")
+            contentResolver.openOutputStream(uri)?.use { out ->
+                FileInputStream(sourceFile).use { input ->
+                    input.copyTo(out)
+                }
+            }
+            "Downloads/Dublor/$fileName"
+        } else {
+            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Dublor")
+            if (!dir.exists()) dir.mkdirs()
+            val file = File(dir, fileName)
+            FileInputStream(sourceFile).use { input ->
+                FileOutputStream(file).use { out ->
+                    input.copyTo(out)
+                }
+            }
+            file.absolutePath
+        }
+    }
+
     private fun setRunningState(running: Boolean) {
         btnPickSrt.isEnabled = !running
+        btnPickVideo.isEnabled = !running
         btnStart.isEnabled = !running && selectedEntries.isNotEmpty()
         btnCancel.isEnabled = running
     }
