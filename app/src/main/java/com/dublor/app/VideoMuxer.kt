@@ -2,6 +2,7 @@ package com.dublor.app
 
 import android.content.Context
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
@@ -12,14 +13,219 @@ import java.nio.ByteBuffer
 object VideoMuxer {
 
     /**
-     * Muxes the original video (video track + original audio track if present)
-     * together with the generated Persian dubbed MP3 into a dual-audio MP4 file.
-     * No video re-encoding is performed, so muxing takes only a few seconds.
+     * Converts the dubbed MP3 to AAC (which Android MediaMuxer supports in MP4),
+     * then muxes the original video + Persian dubbed AAC + original audio into a dual-audio MP4.
+     * No video re-encoding is performed.
      */
     fun muxDualAudio(
         context: Context,
         videoUri: Uri,
         dubMp3File: File,
+        outputMp4File: File
+    ) {
+        val tempAacFile = File(context.cacheDir, "temp_dub_aac.m4a")
+        try {
+            transcodeMp3ToAac(dubMp3File, tempAacFile)
+            muxTracks(context, videoUri, tempAacFile, outputMp4File)
+        } finally {
+            tempAacFile.delete()
+        }
+    }
+
+    /**
+     * Decodes an MP3 file to PCM using MediaCodec and encodes it to AAC-LC inside an M4A container.
+     */
+    private fun transcodeMp3ToAac(inputMp3: File, outputM4a: File) {
+        val extractor = MediaExtractor()
+        var decoder: MediaCodec? = null
+        var encoder: MediaCodec? = null
+        var muxer: MediaMuxer? = null
+
+        try {
+            extractor.setDataSource(inputMp3.absolutePath)
+            var audioTrack = -1
+            var inputFormat: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("audio/")) {
+                    audioTrack = i
+                    inputFormat = fmt
+                    break
+                }
+            }
+            if (audioTrack == -1 || inputFormat == null) {
+                throw RuntimeException("ترک صوتی در فایل MP3 پیدا نشد")
+            }
+            extractor.selectTrack(audioTrack)
+
+            val inputMime = inputFormat.getString(MediaFormat.KEY_MIME)!!
+            val sampleRate = inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            val channelCount = inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+
+            decoder = MediaCodec.createDecoderByType(inputMime)
+            decoder.configure(inputFormat, null, null, 0)
+            decoder.start()
+
+            val aacFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channelCount).apply {
+                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                setInteger(MediaFormat.KEY_BIT_RATE, 64000)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+            }
+            encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+            encoder.configure(aacFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            encoder.start()
+
+            muxer = MediaMuxer(outputM4a.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            var muxerTrackIndex = -1
+            var muxerStarted = false
+
+            val decInfo = MediaCodec.BufferInfo()
+            val encInfo = MediaCodec.BufferInfo()
+            var extractorDone = false
+            var decoderDone = false
+            var encoderDone = false
+            var totalSamplesEncoded = 0L
+
+            while (!encoderDone) {
+                // 1. Feed MP3 data to decoder
+                if (!extractorDone) {
+                    val inIdx = decoder.dequeueInputBuffer(10_000)
+                    if (inIdx >= 0) {
+                        val inBuf = decoder.getInputBuffer(inIdx)!!
+                        val sampleSize = extractor.readSampleData(inBuf, 0)
+                        if (sampleSize < 0) {
+                            decoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            extractorDone = true
+                        } else {
+                            decoder.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+                            extractor.advance()
+                        }
+                    }
+                }
+
+                // 2. Drain PCM from decoder and feed to AAC encoder
+                if (!decoderDone) {
+                    val outIdx = decoder.dequeueOutputBuffer(decInfo, 10_000)
+                    if (outIdx >= 0) {
+                        val outBuf = decoder.getOutputBuffer(outIdx)!!
+                        val isEos = (decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+
+                        if (decInfo.size > 0) {
+                            val pcmBytes = ByteArray(decInfo.size)
+                            outBuf.position(decInfo.offset)
+                            outBuf.get(pcmBytes)
+
+                            var offset = 0
+                            while (offset < pcmBytes.size) {
+                                val encInIdx = encoder.dequeueInputBuffer(10_000)
+                                if (encInIdx >= 0) {
+                                    val encInBuf = encoder.getInputBuffer(encInIdx)!!
+                                    encInBuf.clear()
+                                    val toWrite = minOf(encInBuf.remaining(), pcmBytes.size - offset)
+                                    encInBuf.put(pcmBytes, offset, toWrite)
+                                    val ptsUs = totalSamplesEncoded * 1_000_000L / sampleRate
+                                    totalSamplesEncoded += toWrite / (2 * channelCount)
+                                    encoder.queueInputBuffer(encInIdx, 0, toWrite, ptsUs, 0)
+                                    offset += toWrite
+                                } else {
+                                    // Drain encoder while waiting for input buffer
+                                    val res = drainEncoder(encoder, encInfo, muxer, muxerTrackIndex, muxerStarted)
+                                    muxerTrackIndex = res.first
+                                    muxerStarted = res.second
+                                    if (res.third) encoderDone = true
+                                }
+                            }
+                        }
+
+                        decoder.releaseOutputBuffer(outIdx, false)
+
+                        if (isEos) {
+                            decoderDone = true
+                            // Signal EOS to encoder
+                            while (true) {
+                                val encInIdx = encoder.dequeueInputBuffer(10_000)
+                                if (encInIdx >= 0) {
+                                    val ptsUs = totalSamplesEncoded * 1_000_000L / sampleRate
+                                    encoder.queueInputBuffer(encInIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                    break
+                                }
+                                val res = drainEncoder(encoder, encInfo, muxer, muxerTrackIndex, muxerStarted)
+                                muxerTrackIndex = res.first
+                                muxerStarted = res.second
+                                if (res.third) {
+                                    encoderDone = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Drain AAC packets from encoder to muxer
+                val res = drainEncoder(encoder, encInfo, muxer, muxerTrackIndex, muxerStarted)
+                muxerTrackIndex = res.first
+                muxerStarted = res.second
+                if (res.third) encoderDone = true
+            }
+
+            if (muxerStarted) {
+                muxer.stop()
+            } else {
+                throw RuntimeException("تبدیل صدای دوبله به AAC انجام نشد")
+            }
+        } finally {
+            try { decoder?.stop(); decoder?.release() } catch (_: Exception) {}
+            try { encoder?.stop(); encoder?.release() } catch (_: Exception) {}
+            try { muxer?.release() } catch (_: Exception) {}
+            try { extractor.release() } catch (_: Exception) {}
+        }
+    }
+
+    private fun drainEncoder(
+        encoder: MediaCodec,
+        encInfo: MediaCodec.BufferInfo,
+        muxer: MediaMuxer,
+        currentTrackIndex: Int,
+        currentMuxerStarted: Boolean
+    ): Triple<Int, Boolean, Boolean> {
+        var trackIndex = currentTrackIndex
+        var muxerStarted = currentMuxerStarted
+        var done = false
+
+        while (true) {
+            val outIdx = encoder.dequeueOutputBuffer(encInfo, 0)
+            when {
+                outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> break
+                outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                    if (!muxerStarted) {
+                        trackIndex = muxer.addTrack(encoder.outputFormat)
+                        muxer.start()
+                        muxerStarted = true
+                    }
+                }
+                outIdx >= 0 -> {
+                    val outBuf = encoder.getOutputBuffer(outIdx)!!
+                    if ((encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && encInfo.size > 0 && muxerStarted) {
+                        outBuf.position(encInfo.offset)
+                        outBuf.limit(encInfo.offset + encInfo.size)
+                        muxer.writeSampleData(trackIndex, outBuf, encInfo)
+                    }
+                    encoder.releaseOutputBuffer(outIdx, false)
+                    if ((encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        done = true
+                        break
+                    }
+                }
+            }
+        }
+        return Triple(trackIndex, muxerStarted, done)
+    }
+
+    private fun muxTracks(
+        context: Context,
+        videoUri: Uri,
+        dubAacFile: File,
         outputMp4File: File
     ) {
         val videoExtractor = MediaExtractor()
@@ -30,7 +236,7 @@ object VideoMuxer {
 
         try {
             videoExtractor.setDataSource(pfd.fileDescriptor)
-            dubExtractor.setDataSource(dubMp3File.absolutePath)
+            dubExtractor.setDataSource(dubAacFile.absolutePath)
 
             var srcVideoTrack = -1
             var srcOrigAudioTrack = -1
@@ -77,9 +283,19 @@ object VideoMuxer {
 
             muxer = MediaMuxer(outputMp4File.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
 
+            if (videoFormat.containsKey(MediaFormat.KEY_ROTATION)) {
+                muxer.setOrientationHint(videoFormat.getInteger(MediaFormat.KEY_ROTATION))
+            }
+
             val outVideoTrack = muxer.addTrack(videoFormat)
             val outDubTrack = muxer.addTrack(dubFormat)
-            val outOrigAudioTrack = if (origAudioFormat != null) muxer.addTrack(origAudioFormat) else -1
+            val outOrigAudioTrack = if (origAudioFormat != null) {
+                try {
+                    muxer.addTrack(origAudioFormat)
+                } catch (_: Exception) {
+                    -1
+                }
+            } else -1
 
             muxer.start()
 
@@ -89,10 +305,10 @@ object VideoMuxer {
             // 1. Copy video track
             copyTrack(videoExtractor, srcVideoTrack, muxer, outVideoTrack, buffer, bufferInfo)
 
-            // 2. Copy Persian dubbed audio track (Track 1 - default Persian)
+            // 2. Copy Persian dubbed AAC track (Track 1)
             copyTrack(dubExtractor, srcDubTrack, muxer, outDubTrack, buffer, bufferInfo)
 
-            // 3. Copy original audio track (Track 2 - original language)
+            // 3. Copy original audio track (Track 2)
             if (srcOrigAudioTrack != -1 && outOrigAudioTrack != -1) {
                 videoExtractor.unselectTrack(srcVideoTrack)
                 copyTrack(videoExtractor, srcOrigAudioTrack, muxer, outOrigAudioTrack, buffer, bufferInfo)
